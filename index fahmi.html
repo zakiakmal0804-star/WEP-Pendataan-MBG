@@ -1,0 +1,939 @@
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken } from 'firebase/auth';
+import { getFirestore, collection, query, where, onSnapshot, doc, setDoc, updateDoc, deleteDoc, addDoc, serverTimestamp, getDocs } from 'firebase/firestore';
+import { LogOut, LayoutDashboard, UserPlus, History, School, CheckCircle, Clock, Users, BarChart3, Upload } from 'lucide-react';
+
+// --- FIREBASE INITIALIZATION AND CONFIG ---
+// Global variables provided by the environment
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-mbg-app-id';
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+// Firebase service instances
+let app, db, auth;
+
+if (firebaseConfig) {
+    app = initializeApp(firebaseConfig);
+    db = getFirestore(app);
+    auth = getAuth(app);
+} else {
+    console.error("Firebase Config tidak ditemukan. Aplikasi akan berjalan dalam mode simulasi data.");
+}
+
+// Helper function to get collection path for public data
+const getCollectionPath = (collectionName) => {
+    return `artifacts/${appId}/public/data/${collectionName}`;
+};
+
+// Static school list
+const SCHOOL_LIST = [
+    { id: 'sman1', name: 'SMAN 1 Bangkalan' },
+    { id: 'sman2', name: 'SMAN 2 Bangkalan' },
+    { id: 'sman3', name: 'SMAN 3 Bangkalan' },
+    { id: 'sman4', name: 'SMAN 4 Bangkalan' },
+    { id: 'smkn1', name: 'SMKN 1 Bangkalan' },
+    { id: 'smkn2', name: 'SMKN 2 Bangkalan' },
+    { id: 'smkn3', name: 'SMKN 3 Bangkalan' },
+];
+
+// --- UTILITIES ---
+const getCurrentDate = () => {
+    const today = new Date();
+    const yyyy = today.getFullYear();
+    const mm = String(today.getMonth() + 1).padStart(2, '0'); // Months start at 0
+    const dd = String(today.getDate()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd}`;
+};
+
+const formatTime = (timestamp) => {
+    if (!timestamp) return '-';
+    // Use the JavaScript Date object directly if it's not a Firestore Timestamp object
+    const date = timestamp.toDate ? timestamp.toDate() : new Date(timestamp);
+    return date.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+};
+
+const todayDate = getCurrentDate();
+
+// --- MAIN APPLICATION COMPONENT ---
+const App = () => {
+    const [isAuthReady, setIsAuthReady] = useState(false);
+    const [userId, setUserId] = useState(null);
+    const [selectedSchoolId, setSelectedSchoolId] = useState(null);
+    const [view, setView] = useState('dashboard'); // 'dashboard', 'checkin', 'manage', 'history'
+    const [userRole, setUserRole] = useState('petugas'); // 'petugas' or 'admin' (Simplified for this app)
+    const [students, setStudents] = useState([]);
+    const [records, setRecords] = useState([]);
+
+    // 1. Firebase Authentication Setup
+    useEffect(() => {
+        const initializeAuth = async () => {
+            if (!auth) {
+                console.warn("Firebase Auth tidak tersedia.");
+                setIsAuthReady(true);
+                return;
+            }
+            try {
+                // Use custom token if available, otherwise sign in anonymously
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+                const currentUser = auth.currentUser;
+                setUserId(currentUser?.uid || crypto.randomUUID());
+            } catch (error) {
+                console.error("Gagal melakukan otentikasi Firebase:", error);
+            } finally {
+                setIsAuthReady(true);
+            }
+        };
+
+        if (firebaseConfig) {
+            initializeAuth();
+        } else {
+            // Mock authentication if config is missing
+            setUserId(crypto.randomUUID());
+            setIsAuthReady(true);
+        }
+    }, []);
+
+    // 2. Firestore Data Listener
+    useEffect(() => {
+        if (!isAuthReady || !db || !selectedSchoolId) {
+            // Wait for auth and school selection
+            return;
+        }
+
+        const studentsCollectionRef = collection(db, getCollectionPath('students'));
+        const recordsCollectionRef = collection(db, getCollectionPath('mbg_records'));
+
+        // Query students specific to the selected school
+        const studentsQuery = query(studentsCollectionRef, where("schoolId", "==", selectedSchoolId));
+        const studentsUnsub = onSnapshot(studentsQuery, (snapshot) => {
+            const studentData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            setStudents(studentData);
+            console.log(`Loaded ${studentData.length} students for ${selectedSchoolId}`);
+        }, (error) => {
+            console.error("Error fetching students:", error);
+        });
+
+        // Query all records for the selected school (for history/dashboard)
+        const recordsQuery = query(recordsCollectionRef, where("schoolId", "==", selectedSchoolId));
+        const recordsUnsub = onSnapshot(recordsQuery, (snapshot) => {
+            const recordData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            setRecords(recordData);
+            console.log(`Loaded ${recordData.length} records for ${selectedSchoolId}`);
+        }, (error) => {
+            console.error("Error fetching records:", error);
+        });
+
+        // Cleanup listeners on unmount or school change
+        return () => {
+            studentsUnsub();
+            recordsUnsub();
+        };
+    }, [isAuthReady, selectedSchoolId]);
+
+    // Derived data for Dashboard
+    const { studentsToday, studentsNotTaken, totalStudents, dailySummary, weeklySummary } = useMemo(() => {
+        const todayRecords = records.filter(r => r.date === todayDate);
+        const takenNISNs = new Set(todayRecords.map(r => r.nisn));
+
+        const studentsToday = todayRecords.length;
+        const totalStudents = students.length;
+        const studentsNotTaken = totalStudents - studentsToday;
+
+        // Weekly Summary (Simple: Last 7 days including today)
+        const weeklyData = {};
+        const classes = [...new Set(students.map(s => s.class))].sort();
+
+        for (let i = 0; i < 7; i++) {
+            const d = new Date();
+            d.setDate(d.getDate() - i);
+            const dateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+            const count = records.filter(r => r.date === dateStr).length;
+            weeklyData[dateStr] = count;
+        }
+
+        // Daily Summary by Class
+        const dailySummary = classes.map(cls => {
+            const totalInClass = students.filter(s => s.class === cls).length;
+            const takenInClass = students.filter(s => s.class === cls && takenNISNs.has(s.nisn)).length;
+            return {
+                class: cls,
+                total: totalInClass,
+                taken: takenInClass,
+                percentage: totalInClass > 0 ? Math.round((takenInClass / totalInClass) * 100) : 0,
+            };
+        }).sort((a, b) => a.class.localeCompare(b.class));
+
+        return {
+            studentsToday,
+            studentsNotTaken,
+            totalStudents,
+            dailySummary,
+            weeklySummary: weeklyData,
+        };
+    }, [students, records]);
+
+    // --- COMPONENTS ---
+
+    // Component 1: School Selector (Initial Screen)
+    if (!selectedSchoolId) {
+        return (
+            <SchoolSelector
+                schoolList={SCHOOL_LIST}
+                onSelectSchool={(id) => setSelectedSchoolId(id)}
+            />
+        );
+    }
+
+    // Component 2: Main App Layout (After school selection)
+    const selectedSchool = SCHOOL_LIST.find(s => s.id === selectedSchoolId);
+
+    const Sidebar = () => (
+        <div className="md:w-64 bg-white shadow-xl p-4 space-y-2 border-r border-gray-100 h-full">
+            <h2 className="text-xl font-bold text-gray-800 mb-4 flex items-center">
+                <School className="w-5 h-5 mr-2 text-blue-600" />
+                MBG {selectedSchool.name.replace('Bangkalan', '')}
+            </h2>
+            <nav className="space-y-1">
+                <SidebarItem
+                    icon={LayoutDashboard}
+                    label="Dashboard"
+                    active={view === 'dashboard'}
+                    onClick={() => setView('dashboard')}
+                    role="petugas"
+                />
+                <SidebarItem
+                    icon={CheckCircle}
+                    label="Cek-In Pengambilan"
+                    active={view === 'checkin'}
+                    onClick={() => setView('checkin')}
+                    role="petugas"
+                />
+                <SidebarItem
+                    icon={History}
+                    label="Riwayat & Rekap"
+                    active={view === 'history'}
+                    onClick={() => setView('history')}
+                    role="admin"
+                />
+                <SidebarItem
+                    icon={UserPlus}
+                    label="Manajemen Siswa"
+                    active={view === 'manage'}
+                    onClick={() => setView('manage')}
+                    role="admin"
+                />
+            </nav>
+            <div className="pt-4 border-t border-gray-100">
+                <button
+                    onClick={() => setSelectedSchoolId(null)}
+                    className="w-full text-left py-2 px-3 rounded-lg text-sm text-red-600 hover:bg-red-50 transition duration-150 flex items-center"
+                >
+                    <LogOut className="w-4 h-4 mr-2" />
+                    Ganti Sekolah
+                </button>
+            </div>
+            <div className="text-xs text-gray-500 mt-4 p-2 bg-gray-50 rounded-lg">
+                <p>Role Aktif: <span className="font-semibold text-blue-600">{userRole.toUpperCase()}</span></p>
+                <p>UserID: <span className="text-gray-400 truncate block">{userId || 'N/A'}</span></p>
+                {userRole === 'petugas' && (
+                    <button
+                        onClick={() => setUserRole('admin')}
+                        className="mt-2 text-xs font-medium text-purple-600 hover:text-purple-700"
+                    >
+                        [Ubah ke Role Admin]
+                    </button>
+                )}
+                {userRole === 'admin' && (
+                    <button
+                        onClick={() => setUserRole('petugas')}
+                        className="mt-2 text-xs font-medium text-green-600 hover:text-green-700"
+                    >
+                        [Ubah ke Role Petugas]
+                    </button>
+                )}
+            </div>
+        </div>
+    );
+
+    const SidebarItem = ({ icon: Icon, label, active, onClick, role }) => {
+        if (role === 'admin' && userRole !== 'admin') return null; // Hide admin features for petugas
+        const baseStyle = "flex items-center py-2 px-3 rounded-lg text-sm transition duration-150";
+        const activeStyle = active ? "bg-blue-600 text-white font-semibold shadow-md" : "text-gray-600 hover:bg-gray-100";
+
+        return (
+            <button
+                onClick={onClick}
+                className={`${baseStyle} ${activeStyle} w-full text-left`}
+            >
+                <Icon className="w-4 h-4 mr-3" />
+                {label}
+            </button>
+        );
+    };
+
+    return (
+        <div className="min-h-screen bg-gray-50 flex flex-col md:flex-row">
+            {/* Sidebar (Visible on Desktop, Hidden on Mobile) */}
+            <div className="hidden md:block">
+                <Sidebar />
+            </div>
+
+            {/* Mobile Header and Navigation */}
+            <header className="md:hidden bg-white shadow-md p-3 sticky top-0 z-10">
+                <div className="flex justify-between items-center">
+                    <h1 className="text-xl font-bold text-blue-600">MBG - {selectedSchool.name.split(' ')[1]}</h1>
+                    <button onClick={() => setView('sidebar')} className="p-2 rounded-full bg-gray-100">
+                        <LayoutDashboard className="w-6 h-6 text-gray-600" />
+                    </button>
+                </div>
+                <nav className="flex space-x-2 mt-2 overflow-x-auto pb-1">
+                    <MobileNavItem label="Dashboard" icon={LayoutDashboard} active={view === 'dashboard'} onClick={() => setView('dashboard')} role="petugas" />
+                    <MobileNavItem label="Cek-In" icon={CheckCircle} active={view === 'checkin'} onClick={() => setView('checkin')} role="petugas" />
+                    {userRole === 'admin' && (
+                        <>
+                            <MobileNavItem label="Riwayat" icon={History} active={view === 'history'} onClick={() => setView('history')} role="admin" />
+                            <MobileNavItem label="Manajemen" icon={UserPlus} active={view === 'manage'} onClick={() => setView('manage')} role="admin" />
+                        </>
+                    )}
+                </nav>
+            </header>
+
+            {/* Main Content Area */}
+            <main className="flex-1 p-4 sm:p-6 overflow-y-auto">
+                {view === 'sidebar' && <Sidebar />} {/* Mobile sidebar view */}
+                {view === 'dashboard' && <AdminDashboard
+                    schoolName={selectedSchool.name}
+                    {...{ studentsToday, studentsNotTaken, totalStudents, dailySummary, weeklySummary, students, records }}
+                />}
+                {view === 'checkin' && <CheckInView
+                    schoolId={selectedSchoolId}
+                    students={students}
+                    records={records}
+                    db={db}
+                />}
+                {view === 'manage' && userRole === 'admin' && <StudentManagement
+                    schoolId={selectedSchoolId}
+                    students={students}
+                    db={db}
+                />}
+                {view === 'history' && userRole === 'admin' && <HistoryView
+                    records={records}
+                    students={students}
+                />}
+
+                {/* Always show the user ID/Role in footer for mobile */}
+                <div className="md:hidden mt-6 text-center text-xs text-gray-500 p-2 bg-white rounded-lg shadow">
+                    <p>Role: <span className="font-semibold text-blue-600">{userRole.toUpperCase()}</span> | School: {selectedSchool.name}</p>
+                    <button
+                        onClick={() => setSelectedSchoolId(null)}
+                        className="mt-1 text-xs font-medium text-red-600 hover:text-red-700"
+                    >
+                        Ganti Sekolah <LogOut className="w-3 h-3 inline ml-1" />
+                    </button>
+                </div>
+            </main>
+        </div>
+    );
+};
+
+const MobileNavItem = ({ icon: Icon, label, active, onClick, role }) => {
+    if (role === 'admin' && auth.currentUser?.role !== 'admin') return null; // Simplified role check
+    const activeStyle = active ? "bg-blue-600 text-white" : "bg-gray-100 text-gray-600 hover:bg-gray-200";
+    return (
+        <button
+            onClick={onClick}
+            className={`flex flex-col items-center justify-center p-2 rounded-lg text-xs flex-shrink-0 ${activeStyle}`}
+        >
+            <Icon className="w-4 h-4" />
+            <span className="mt-0.5">{label}</span>
+        </button>
+    );
+};
+
+// --- VIEW COMPONENTS ---
+
+// View 1: School Selector
+const SchoolSelector = ({ schoolList, onSelectSchool }) => {
+    const [selectedId, setSelectedId] = useState(null);
+    const [loginAs, setLoginAs] = useState('petugas'); // 'petugas' or 'admin'
+
+    return (
+        <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-blue-500 to-indigo-600 p-4">
+            <div className="w-full max-w-md bg-white p-6 sm:p-8 rounded-2xl shadow-2xl text-center">
+                <School className="w-12 h-12 mx-auto text-blue-600 mb-4" />
+                <h1 className="text-2xl font-extrabold text-gray-800 mb-2">Aplikasi Pendataan MBG</h1>
+                <p className="text-gray-500 mb-6">Pilih Sekolah dan Role Anda</p>
+
+                <div className="space-y-4">
+                    <select
+                        className="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 transition duration-150 text-gray-700 bg-gray-50"
+                        value={selectedId || ''}
+                        onChange={(e) => setSelectedId(e.target.value)}
+                    >
+                        <option value="" disabled>-- Pilih Sekolah --</option>
+                        {schoolList.map(school => (
+                            <option key={school.id} value={school.id}>{school.name}</option>
+                        ))}
+                    </select>
+
+                    <div className="flex justify-center space-x-4">
+                        <RoleButton label="Petugas MBG" currentRole={loginAs} targetRole="petugas" onClick={() => setLoginAs('petugas')} />
+                        <RoleButton label="Admin Sekolah" currentRole={loginAs} targetRole="admin" onClick={() => setLoginAs('admin')} />
+                    </div>
+
+                    <button
+                        onClick={() => onSelectSchool(selectedId, loginAs)}
+                        disabled={!selectedId}
+                        className={`w-full py-3 mt-6 font-bold text-white rounded-lg shadow-lg transition duration-300 ${!selectedId
+                            ? 'bg-gray-400 cursor-not-allowed'
+                            : 'bg-blue-600 hover:bg-blue-700 active:scale-[0.98] shadow-blue-500/50'
+                            }`}
+                    >
+                        Masuk sebagai {loginAs === 'admin' ? 'Admin' : 'Petugas'}
+                    </button>
+                </div>
+            </div>
+        </div>
+    );
+};
+
+const RoleButton = ({ label, currentRole, targetRole, onClick }) => {
+    const isActive = currentRole === targetRole;
+    return (
+        <button
+            onClick={onClick}
+            className={`flex-1 p-3 rounded-lg font-medium transition duration-150 border-2 ${isActive
+                ? 'bg-blue-50 border-blue-600 text-blue-700 shadow-inner'
+                : 'bg-white border-gray-300 text-gray-600 hover:bg-gray-50'
+                }`}
+        >
+            {label}
+        </button>
+    );
+};
+
+
+// View 2: Check-In Pengambilan MBG
+const CheckInView = ({ schoolId, students, records, db }) => {
+    const [nisn, setNisn] = useState('');
+    const [message, setMessage] = useState('');
+    const [status, setStatus] = useState(null); // 'success', 'error', 'info'
+
+    const handleCheckIn = async () => {
+        if (!nisn || !db) {
+            setStatus('error');
+            setMessage('NISN tidak boleh kosong.');
+            return;
+        }
+
+        const student = students.find(s => s.nisn === nisn);
+        if (!student) {
+            setStatus('error');
+            setMessage(`NISN ${nisn} tidak terdaftar di sekolah ini.`);
+            return;
+        }
+
+        const alreadyTaken = records.some(r => r.nisn === nisn && r.date === todayDate);
+
+        if (alreadyTaken) {
+            setStatus('error');
+            setMessage(`⚠️ Gagal: ${student.name} sudah mengambil MBG hari ini (${todayDate}).`);
+            return;
+        }
+
+        // Proceed with recording the meal collection
+        try {
+            const recordsCollectionRef = collection(db, getCollectionPath('mbg_records'));
+            await addDoc(recordsCollectionRef, {
+                nisn: student.nisn,
+                name: student.name,
+                class: student.class,
+                schoolId: schoolId,
+                timestamp: serverTimestamp(),
+                date: todayDate,
+            });
+
+            setStatus('success');
+            setMessage(`✅ Berhasil! MBG untuk ${student.name} (${student.class}) tercatat.`);
+            setNisn('');
+        } catch (error) {
+            console.error("Gagal mencatat pengambilan MBG:", error);
+            setStatus('error');
+            setMessage('Gagal mencatat data ke server. Coba lagi.');
+        }
+    };
+
+    const StatusMessage = () => {
+        if (!message) return null;
+        const color = status === 'success' ? 'bg-green-100 text-green-700 border-green-400'
+            : status === 'error' ? 'bg-red-100 text-red-700 border-red-400'
+                : 'bg-blue-100 text-blue-700 border-blue-400';
+        return (
+            <div className={`p-4 rounded-lg border-l-4 font-medium ${color}`}>
+                {message}
+            </div>
+        );
+    };
+
+    return (
+        <div className="max-w-xl mx-auto bg-white p-6 rounded-xl shadow-lg">
+            <h2 className="text-2xl font-bold text-blue-600 mb-6 flex items-center"><CheckCircle className="w-6 h-6 mr-2" /> Cek-In Pengambilan MBG</h2>
+            <p className="text-gray-500 mb-6">Masukkan NISN atau Scan QR Siswa. Data hari ini: {todayDate}</p>
+
+            <StatusMessage />
+
+            <div className="space-y-4 mt-4">
+                <input
+                    type="text"
+                    placeholder="Masukkan NISN atau NIS (Simulasi QR)"
+                    value={nisn}
+                    onChange={(e) => {
+                        setNisn(e.target.value);
+                        setMessage('');
+                        setStatus(null);
+                    }}
+                    onKeyDown={(e) => {
+                        if (e.key === 'Enter') handleCheckIn();
+                    }}
+                    className="w-full p-4 text-lg border-2 border-gray-300 rounded-xl focus:ring-blue-500 focus:border-blue-500"
+                />
+
+                <button
+                    onClick={handleCheckIn}
+                    className="w-full py-4 bg-green-500 text-white text-xl font-bold rounded-xl hover:bg-green-600 transition duration-150 active:scale-[0.99] shadow-md shadow-green-300/50"
+                >
+                    Ambil MBG
+                </button>
+            </div>
+            <div className="mt-6 p-4 bg-blue-50 rounded-lg text-sm text-blue-700">
+                <p>Total Siswa Terdaftar: <span className="font-bold">{students.length}</span></p>
+                <p>Sudah Mengambil Hari Ini: <span className="font-bold text-green-600">{records.filter(r => r.date === todayDate).length}</span></p>
+            </div>
+        </div>
+    );
+};
+
+
+// View 3: Admin Dashboard (Overview)
+const AdminDashboard = ({ schoolName, studentsToday, studentsNotTaken, totalStudents, dailySummary, weeklySummary, students, records }) => {
+    const todayTaken = records.filter(r => r.date === todayDate);
+
+    // Simple Chart Data (Last 7 days)
+    const chartLabels = Object.keys(weeklySummary).sort();
+    const chartData = chartLabels.map(key => weeklySummary[key]);
+    const maxData = Math.max(...chartData, 10); // Ensure min height is visible
+
+    return (
+        <div className="space-y-6">
+            <h1 className="text-3xl font-extrabold text-gray-800 flex items-center"><LayoutDashboard className="w-7 h-7 mr-3 text-blue-600" /> Dashboard MBG {schoolName}</h1>
+            <p className="text-lg text-gray-600">Ringkasan Pengambilan Makan Bergizi Gratis per {todayDate}</p>
+
+            {/* KARTU RINGKASAN */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <SummaryCard title="Total Siswa" value={totalStudents} icon={Users} color="bg-blue-600" />
+                <SummaryCard title="Sudah Mengambil Hari Ini" value={studentsToday} icon={CheckCircle} color="bg-green-600" />
+                <SummaryCard title="Belum Mengambil Hari Ini" value={studentsNotTaken} icon={Clock} color="bg-red-600" />
+            </div>
+
+            {/* GRAFIK MINGGUAN */}
+            <div className="bg-white p-6 rounded-xl shadow-lg">
+                <h3 className="text-xl font-semibold mb-4 flex items-center text-gray-700"><BarChart3 className="w-5 h-5 mr-2" /> Rekap Mingguan</h3>
+                <div className="h-48 relative">
+                    <BarChart labels={chartLabels} data={chartData} max={maxData} />
+                </div>
+                <p className="text-sm text-gray-500 mt-2 text-center">Jumlah pengambilan dalam 7 hari terakhir.</p>
+            </div>
+
+            {/* REKAP HARIAN PER KELAS */}
+            <div className="bg-white p-6 rounded-xl shadow-lg">
+                <h3 className="text-xl font-semibold mb-4 text-gray-700">Rekap Harian per Kelas</h3>
+                <table className="min-w-full divide-y divide-gray-200">
+                    <thead className="bg-gray-50">
+                        <tr>
+                            <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">Kelas</th>
+                            <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">Mengambil</th>
+                            <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">Total</th>
+                            <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">%</th>
+                        </tr>
+                    </thead>
+                    <tbody className="bg-white divide-y divide-gray-200">
+                        {dailySummary.map((item, index) => (
+                            <tr key={index} className="hover:bg-gray-50">
+                                <td className="px-3 py-2 whitespace-nowrap text-sm font-medium text-gray-900">{item.class}</td>
+                                <td className="px-3 py-2 whitespace-nowrap text-sm text-green-600 font-semibold">{item.taken}</td>
+                                <td className="px-3 py-2 whitespace-nowrap text-sm text-gray-500">{item.total}</td>
+                                <td className="px-3 py-2 whitespace-nowrap text-sm text-blue-600">{item.percentage}%</td>
+                            </tr>
+                        ))}
+                    </tbody>
+                </table>
+            </div>
+
+            {/* DAFTAR BELUM MENGAMBIL */}
+            <div className="bg-white p-6 rounded-xl shadow-lg">
+                <h3 className="text-xl font-semibold mb-4 text-red-600">Daftar Siswa Belum Mengambil Hari Ini ({studentsNotTaken})</h3>
+                <div className="max-h-60 overflow-y-auto">
+                    <ul className="divide-y divide-gray-100">
+                        {students
+                            .filter(s => !todayTaken.some(r => r.nisn === s.nisn))
+                            .sort((a, b) => a.class.localeCompare(b.class) || a.name.localeCompare(b.name))
+                            .map((s, index) => (
+                                <li key={s.id} className="py-2 flex justify-between items-center text-sm">
+                                    <span className="font-medium text-gray-800">{s.name}</span>
+                                    <span className="text-gray-500 bg-gray-100 px-2 py-0.5 rounded-full text-xs">{s.class} (NISN: {s.nisn})</span>
+                                </li>
+                            ))}
+                    </ul>
+                </div>
+            </div>
+        </div>
+    );
+};
+
+// Sub-Component for Dashboard
+const SummaryCard = ({ title, value, icon: Icon, color }) => (
+    <div className="bg-white p-5 rounded-xl shadow-md flex items-center justify-between border-b-4 border-gray-100 hover:shadow-lg transition duration-300">
+        <div>
+            <p className="text-sm font-medium text-gray-500">{title}</p>
+            <p className="text-3xl font-extrabold text-gray-900">{value}</p>
+        </div>
+        <div className={`p-3 rounded-full ${color} bg-opacity-80 text-white`}>
+            <Icon className="w-6 h-6" />
+        </div>
+    </div>
+);
+
+// Simple Bar Chart using SVG
+const BarChart = ({ labels, data, max }) => {
+    const totalBars = labels.length;
+    return (
+        <svg viewBox={`0 0 ${totalBars * 60 + 20} 180`} className="w-full h-full">
+            {/* X-Axis Labels */}
+            {labels.map((label, index) => (
+                <text key={`label-${index}`} x={index * 60 + 30} y="175" textAnchor="middle" fontSize="10" fill="#6B7280">
+                    {label.substring(5).replace('-', '/')}
+                </text>
+            ))}
+
+            {/* Bars and Values */}
+            {data.map((value, index) => {
+                const height = (value / max) * 150;
+                return (
+                    <g key={`bar-${index}`}>
+                        <rect
+                            x={index * 60 + 10}
+                            y={160 - height}
+                            width="40"
+                            height={height}
+                            fill="#3B82F6"
+                            rx="5"
+                            className="transition-all duration-500 ease-out"
+                        />
+                        <text x={index * 60 + 30} y={155 - height} textAnchor="middle" fontSize="10" fontWeight="bold" fill="#1D4ED8">
+                            {value}
+                        </text>
+                    </g>
+                );
+            })}
+
+            {/* Y-Axis Line */}
+            <line x1="0" y1="160" x2={totalBars * 60 + 20} y2="160" stroke="#E5E7EB" strokeWidth="2" />
+        </svg>
+    );
+};
+
+
+// View 4: Student Data Management (Admin only)
+const StudentManagement = ({ schoolId, students, db }) => {
+    const [isModalOpen, setIsModalOpen] = useState(false);
+    const [nisn, setNisn] = useState('');
+    const [name, setName] = useState('');
+    const [className, setClassName] = useState('');
+    const [isEditing, setIsEditing] = useState(false);
+    const [editId, setEditId] = useState(null);
+
+    const openCreateModal = () => {
+        setNisn('');
+        setName('');
+        setClassName('');
+        setIsEditing(false);
+        setEditId(null);
+        setIsModalOpen(true);
+    };
+
+    const openEditModal = (student) => {
+        setNisn(student.nisn);
+        setName(student.name);
+        setClassName(student.class);
+        setIsEditing(true);
+        setEditId(student.id);
+        setIsModalOpen(true);
+    };
+
+    const handleSave = async () => {
+        if (!nisn || !name || !className) return;
+
+        try {
+            const studentsCollectionRef = collection(db, getCollectionPath('students'));
+
+            if (isEditing && editId) {
+                // Update Student
+                await updateDoc(doc(studentsCollectionRef, editId), {
+                    nisn,
+                    name,
+                    class: className,
+                });
+            } else {
+                // Check for duplication before creating
+                const existing = students.find(s => s.nisn === nisn);
+                if (existing) {
+                    alert('Gagal: NISN sudah terdaftar. Gunakan fitur Edit untuk mengubah data.');
+                    return;
+                }
+                // Create New Student
+                await addDoc(studentsCollectionRef, {
+                    nisn,
+                    name,
+                    class: className,
+                    schoolId: schoolId,
+                    qrCodeUrl: `https://example.com/qr?nisn=${nisn}`, // Simulation
+                });
+            }
+
+            setIsModalOpen(false);
+        } catch (error) {
+            console.error("Gagal menyimpan data siswa:", error);
+            alert('Terjadi kesalahan saat menyimpan data.');
+        }
+    };
+
+    const handleDelete = async (id) => {
+        if (!window.confirm("Apakah Anda yakin ingin menghapus data siswa ini?")) return;
+        try {
+            await deleteDoc(doc(db, getCollectionPath('students'), id));
+        } catch (error) {
+            console.error("Gagal menghapus data siswa:", error);
+            alert('Terjadi kesalahan saat menghapus data.');
+        }
+    };
+
+    const handleImportSimulation = () => {
+        alert("Simulasi Import Data Siswa: Fitur ini akan memproses file Excel/CSV. Saat ini, silakan gunakan Tambah Manual untuk demo.");
+    };
+
+    return (
+        <div className="space-y-6">
+            <h1 className="text-3xl font-extrabold text-gray-800 flex items-center"><UserPlus className="w-7 h-7 mr-3 text-purple-600" /> Manajemen Data Siswa</h1>
+
+            <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center p-4 bg-purple-50 rounded-xl shadow-inner">
+                <p className="font-semibold text-gray-700">Total Siswa Terdaftar: <span className="text-2xl text-purple-600 font-bold">{students.length}</span></p>
+                <div className="space-x-2 mt-3 sm:mt-0">
+                    <button
+                        onClick={handleImportSimulation}
+                        className="py-2 px-4 bg-gray-200 text-gray-700 rounded-lg hover:bg-gray-300 transition duration-150 flex items-center text-sm"
+                    >
+                        <Upload className="w-4 h-4 mr-1" /> Import Excel
+                    </button>
+                    <button
+                        onClick={openCreateModal}
+                        className="py-2 px-4 bg-purple-600 text-white rounded-lg hover:bg-purple-700 transition duration-150 flex items-center text-sm shadow-md shadow-purple-300/50"
+                    >
+                        <UserPlus className="w-4 h-4 mr-1" /> Tambah Siswa
+                    </button>
+                </div>
+            </div>
+
+            <div className="bg-white p-4 rounded-xl shadow-lg overflow-x-auto">
+                <table className="min-w-full divide-y divide-gray-200">
+                    <thead className="bg-gray-50">
+                        <tr>
+                            <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">NISN</th>
+                            <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">Nama Siswa</th>
+                            <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">Kelas</th>
+                            <th className="px-3 py-2 text-center text-xs font-medium text-gray-500 uppercase">Aksi</th>
+                        </tr>
+                    </thead>
+                    <tbody className="bg-white divide-y divide-gray-100">
+                        {students
+                            .sort((a, b) => a.class.localeCompare(b.class) || a.name.localeCompare(b.name))
+                            .map((student) => (
+                                <tr key={student.id} className="hover:bg-gray-50">
+                                    <td className="px-3 py-2 whitespace-nowrap text-sm font-code text-gray-500">{student.nisn}</td>
+                                    <td className="px-3 py-2 whitespace-nowrap text-sm font-medium text-gray-900">{student.name}</td>
+                                    <td className="px-3 py-2 whitespace-nowrap text-sm text-gray-700">{student.class}</td>
+                                    <td className="px-3 py-2 whitespace-nowrap text-center text-sm font-medium space-x-2">
+                                        <button
+                                            onClick={() => openEditModal(student)}
+                                            className="text-blue-600 hover:text-blue-800"
+                                        >
+                                            Edit
+                                        </button>
+                                        <button
+                                            onClick={() => handleDelete(student.id)}
+                                            className="text-red-600 hover:text-red-800"
+                                        >
+                                            Hapus
+                                        </button>
+                                    </td>
+                                </tr>
+                            ))}
+                    </tbody>
+                </table>
+            </div>
+
+            {/* Modal Tambah/Edit Siswa */}
+            {isModalOpen && (
+                <Modal onClose={() => setIsModalOpen(false)} title={isEditing ? "Edit Data Siswa" : "Tambah Siswa Baru"}>
+                    <div className="space-y-4">
+                        <InputGroup label="NISN/NIS" value={nisn} onChange={setNisn} placeholder="Contoh: 1234567890" disabled={isEditing} />
+                        <InputGroup label="Nama Siswa" value={name} onChange={setName} placeholder="Contoh: Budi Santoso" />
+                        <InputGroup label="Kelas" value={className} onChange={setClassName} placeholder="Contoh: XII IPA 1" />
+                        <button
+                            onClick={handleSave}
+                            className="w-full py-3 mt-4 bg-purple-600 text-white font-bold rounded-lg hover:bg-purple-700 transition"
+                        >
+                            {isEditing ? 'Simpan Perubahan' : 'Tambah Siswa'}
+                        </button>
+                    </div>
+                </Modal>
+            )}
+        </div>
+    );
+};
+
+
+// View 5: History View (Admin only)
+const HistoryView = ({ records, students }) => {
+    const [dateFilter, setDateFilter] = useState('');
+    const [classFilter, setClassFilter] = useState('');
+    const [nameFilter, setNameFilter] = useState('');
+
+    const classes = useMemo(() => {
+        return ['Semua Kelas', ...new Set(students.map(s => s.class))].sort();
+    }, [students]);
+
+    const filteredRecords = useMemo(() => {
+        return records.filter(r => {
+            const dateMatch = !dateFilter || r.date === dateFilter;
+            const classMatch = classFilter === 'Semua Kelas' || !classFilter || r.class === classFilter;
+            const nameMatch = !nameFilter || r.name.toLowerCase().includes(nameFilter.toLowerCase());
+            return dateMatch && classMatch && nameMatch;
+        }).sort((a, b) => b.timestamp - a.timestamp); // Sort by newest first
+    }, [records, dateFilter, classFilter, nameFilter]);
+
+    const handleExport = () => {
+        const header = ["Tanggal", "Waktu", "NISN", "Nama Siswa", "Kelas"].join('\t');
+        const rows = filteredRecords.map(r => [
+            r.date,
+            formatTime(r.timestamp),
+            r.nisn,
+            r.name,
+            r.class
+        ].join('\t'));
+        const csvContent = header + "\n" + rows.join('\n');
+        // Simple clipboard copy simulation for "Export"
+        document.execCommand('copy', false, csvContent);
+        alert('Data telah disalin ke clipboard (format CSV tab-delimited). Anda bisa menempelkannya ke Excel/Spreadsheet.');
+    };
+
+    return (
+        <div className="space-y-6">
+            <h1 className="text-3xl font-extrabold text-gray-800 flex items-center"><History className="w-7 h-7 mr-3 text-orange-600" /> Riwayat Pengambilan MBG</h1>
+
+            {/* Filter Controls */}
+            <div className="bg-white p-4 rounded-xl shadow-lg grid grid-cols-1 sm:grid-cols-4 gap-4">
+                <InputGroup type="date" label="Filter Tanggal" value={dateFilter} onChange={setDateFilter} />
+
+                <div>
+                    <label className="block text-sm font-medium text-gray-700">Filter Kelas</label>
+                    <select
+                        className="mt-1 w-full p-2 border border-gray-300 rounded-lg"
+                        value={classFilter}
+                        onChange={(e) => setClassFilter(e.target.value)}
+                    >
+                        {classes.map(cls => (
+                            <option key={cls} value={cls}>{cls}</option>
+                        ))}
+                    </select>
+                </div>
+
+                <InputGroup label="Filter Nama Siswa" value={nameFilter} onChange={setNameFilter} placeholder="Masukkan nama" />
+
+                <div className="flex items-end">
+                    <button
+                        onClick={handleExport}
+                        className="w-full py-2 px-4 bg-orange-500 text-white rounded-lg hover:bg-orange-600 transition duration-150 text-sm shadow-md shadow-orange-300/50 flex items-center justify-center"
+                    >
+                        Export ({filteredRecords.length})
+                    </button>
+                </div>
+            </div>
+
+            {/* Riwayat Data */}
+            <div className="bg-white p-4 rounded-xl shadow-lg overflow-x-auto">
+                <h3 className="text-lg font-semibold mb-4 text-gray-700">Ditemukan {filteredRecords.length} Riwayat</h3>
+                <table className="min-w-full divide-y divide-gray-200">
+                    <thead className="bg-gray-50">
+                        <tr>
+                            <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">Tanggal</th>
+                            <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">Waktu</th>
+                            <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">Nama Siswa</th>
+                            <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">Kelas</th>
+                            <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase">NISN</th>
+                        </tr>
+                    </thead>
+                    <tbody className="bg-white divide-y divide-gray-100">
+                        {filteredRecords.map((record, index) => (
+                            <tr key={index} className="hover:bg-gray-50">
+                                <td className="px-3 py-2 whitespace-nowrap text-sm text-gray-900">{record.date}</td>
+                                <td className="px-3 py-2 whitespace-nowrap text-sm text-blue-600 font-semibold">{formatTime(record.timestamp)}</td>
+                                <td className="px-3 py-2 whitespace-nowrap text-sm font-medium text-gray-900">{record.name}</td>
+                                <td className="px-3 py-2 whitespace-nowrap text-sm text-gray-700">{record.class}</td>
+                                <td className="px-3 py-2 whitespace-nowrap text-sm text-gray-500">{record.nisn}</td>
+                            </tr>
+                        ))}
+                    </tbody>
+                </table>
+                {filteredRecords.length === 0 && (
+                    <p className="p-4 text-center text-gray-500">Tidak ada data riwayat yang cocok dengan filter.</p>
+                )}
+            </div>
+        </div>
+    );
+};
+
+// --- MODAL & INPUT COMPONENTS ---
+const Modal = ({ children, onClose, title }) => (
+    <div className="fixed inset-0 bg-gray-900 bg-opacity-75 z-50 flex items-center justify-center p-4">
+        <div className="bg-white w-full max-w-lg p-6 rounded-xl shadow-2xl animate-fade-in-up">
+            <div className="flex justify-between items-center mb-4 border-b pb-2">
+                <h3 className="text-xl font-bold text-gray-800">{title}</h3>
+                <button onClick={onClose} className="text-gray-400 hover:text-gray-600">
+                    &times;
+                </button>
+            </div>
+            {children}
+        </div>
+    </div>
+);
+
+const InputGroup = ({ label, value, onChange, placeholder, type = 'text', disabled = false }) => (
+    <div>
+        <label className="block text-sm font-medium text-gray-700">{label}</label>
+        <input
+            type={type}
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            placeholder={placeholder}
+            disabled={disabled}
+            className={`mt-1 w-full p-2 border rounded-lg focus:ring-blue-500 focus:border-blue-500 ${disabled ? 'bg-gray-100' : 'bg-white border-gray-300'}`}
+        />
+    </div>
+);
+
+export default App;
